@@ -330,6 +330,78 @@ function Test-StatusAnswers {
     if ($text -notmatch 'SiteBlock') { throw "siteblock status answered, but not with a status: $text" }
 }
 
+# Runs a program as another local account with that account's password, waits at most the given seconds, and returns its exit code and what it printed.
+# Windows starts the program with that account's own rights, so a program started as an ordinary account is not elevated.
+function Invoke-ProgramAsUser([string]$userName, [string]$userPassword, [string]$filePath, [string[]]$arguments, [int]$timeoutSeconds = 30) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $filePath
+    $info.Arguments = Join-Arguments $arguments
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.CreateNoWindow = $true
+    $info.UserName = $userName
+    $info.Domain = $env:COMPUTERNAME
+    $info.Password = ConvertTo-SecureString $userPassword -AsPlainText -Force
+    $info.LoadUserProfile = $false
+    # The other account may not be allowed to open this script's folder, so the program starts in the Windows folder, which every account can open.
+    $info.WorkingDirectory = $env:SystemRoot
+    $process = [System.Diagnostics.Process]::Start($info)
+    $outTask = $process.StandardOutput.ReadToEndAsync()
+    $errTask = $process.StandardError.ReadToEndAsync()
+    $exitCode = -1
+    if ($process.WaitForExit($timeoutSeconds * 1000)) {
+        $exitCode = $process.ExitCode
+    } else {
+        Invoke-Program 'taskkill.exe' @('/T', '/F', '/PID', [string]$process.Id) @() 15 | Out-Null
+    }
+    $stdout = $outTask.Result
+    $stderr = $errTask.Result
+    return New-Object PSObject -Property @{ ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Text = ($stdout + "`n" + $stderr).Trim() }
+}
+
+# "siteblock status" also answers for an ordinary account that is not an administrator, which is how the tray app and most people's terminals run.
+# Every other check here runs as administrator, so this is the only one that proves a program without administrator rights can talk to the service.
+# It creates a throwaway local account, runs "siteblock status" as that account, and deletes the account again. The failure message also says who
+# owns the service's pipe as that account sees it, because the client decides from the pipe whether the real service is answering.
+function Test-StandardUserStatus {
+    $userName = 'sbe2e' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    # Upper case, lower case, a digit and a symbol, so Windows' password rule accepts it; 14 characters, because "net user" asks a question about longer ones.
+    $userPassword = 'Sb!' + [guid]::NewGuid().ToString('N').Substring(0, 8) + 'aZ9'
+    $created = Invoke-Program 'net.exe' @('user', $userName, $userPassword, '/add') @() 30
+    if ($created.ExitCode -ne 0) { throw "could not create the test account (net user exited $($created.ExitCode)): $($created.Text)" }
+    try {
+        $status = Invoke-ProgramAsUser $userName $userPassword $CliExe @('status')
+        # The probe runs as the same account: it says whether that account is an administrator, and reads the owner and the access list of the service's pipe.
+        $probeScript = @'
+$ErrorActionPreference = 'Stop'
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$admin = (New-Object System.Security.Principal.WindowsPrincipal($me)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+$rights = [System.IO.Pipes.PipeAccessRights]'ReadData, WriteData, ReadAttributes, ReadExtendedAttributes, ReadPermissions'
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'siteblock', $rights, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification, [System.IO.HandleInheritability]::None)
+try {
+    $pipe.Connect(5000)
+    $security = $pipe.GetAccessControl()
+    $owner = $security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $sddl = $security.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]'Owner, Group, Access')
+    Write-Output "administrator=$admin pipeOwner=$owner pipeSecurity=$sddl"
+} catch {
+    Write-Output "administrator=$admin pipe could not be read: $($_.Exception.Message)"
+} finally {
+    $pipe.Dispose()
+}
+'@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($probeScript))
+        $probe = Invoke-ProgramAsUser $userName $userPassword $WindowsPowerShell @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+        $probeText = "probe exited $($probe.ExitCode): $($probe.Text)"
+        if ($status.ExitCode -ne 0) { throw "siteblock status run as an ordinary account exited $($status.ExitCode): $($status.Text) [$probeText]" }
+        if ($status.StdOut -notmatch 'SiteBlock') { throw "siteblock status run as an ordinary account answered, but not with a status: $($status.Text) [$probeText]" }
+        return "answered for an ordinary account [$probeText]"
+    } finally {
+        Invoke-Program 'net.exe' @('user', $userName, '/delete') @() 30 | Out-Null
+    }
+}
+
 # "siteblock add youtube.com" with a new password piped in (asked twice, because no password is set yet) works.
 function Test-AddSite {
     $result = Invoke-SiteBlock @('add', $TestDomain) @($Password, $Password)
@@ -1143,6 +1215,7 @@ try {
     } else {
         Invoke-Check 'services running' { Test-ServicesRunning }
         Invoke-Check 'status answers' { Test-StatusAnswers }
+        Invoke-Check 'status answers for an ordinary account' { Test-StandardUserStatus }
         Invoke-Check 'add youtube.com' { Test-AddSite }
         Invoke-Check 'hosts file blocks youtube.com' { Test-HostsLines }
         Invoke-Check 'lookup gives 0.0.0.0' { Test-Lookup }
