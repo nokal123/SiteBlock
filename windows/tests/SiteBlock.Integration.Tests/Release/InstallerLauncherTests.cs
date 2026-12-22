@@ -25,7 +25,23 @@ public sealed class InstallerLauncherTests
 
     private static bool IsRem(string line) => Regex.IsMatch(line.TrimStart(), @"^(rem(\s|$)|::)", RegexOptions.IgnoreCase);
 
-    // The line numbers (1-based) of every line that sits inside a bracketed block and names the file's own path. A block opens on a line that ends with "(" and closes on a line
+    // How many "(" are still open, outside quotation marks, in the line's text before the given position. A one-line block such as `if x (echo %~dp0)` has one open before the path.
+    // Decision: any unquoted "(" before the path counts, even after echo (`echo (see "%~dp0")`). Only a full cmd.exe parser could tell a block from text, and a path in unquoted
+    // brackets is the hazard the design describes; a "(" inside quotation marks is text and is not counted.
+    private static int OpenBracketsBefore(string line, int position)
+    {
+        int open = 0;
+        bool quoted = false;
+        for (int i = 0; i < position; i++)
+        {
+            if (line[i] == '"') quoted = !quoted;
+            else if (!quoted && line[i] == '(') open++;
+            else if (!quoted && line[i] == ')' && open > 0) open--;
+        }
+        return open;
+    }
+
+    // The line numbers (1-based) of every line that sits inside a bracketed block, whether the block spans lines or sits on one line (see OpenBracketsBefore) and names the file's own path. A block opens on a line that ends with "(" and closes on a line
     // that starts with ")"; a line like ") else (" closes one block and opens the next, and blocks nest. The opening line and the closing line are not inside. A rem line inside a block
     // is counted: cmd.exe expands %...% on a rem line before it ignores the line, and a "(" or ")" in a comment inside a block is a known way to end the block early, so a comment with
     // the path in it inside a block is not safe either. A rem line outside every block is ignored, because it is never run.
@@ -42,6 +58,7 @@ public sealed class InstallerLauncherTests
             if (closes && depth > 0) depth--;
             if (depth > 0 && !closes && PathUse.IsMatch(line)) found.Add(i + 1);
             else if (depth > 0 && closes && PathUse.IsMatch(line.TrimStart(')', ' '))) found.Add(i + 1);
+            else if (!IsRem(line) && PathUse.Matches(line).Any(m => OpenBracketsBefore(line, m.Index) > 0)) found.Add(i + 1);
             if (!IsRem(line) && line.EndsWith('('))
             {
                 depth++;
@@ -84,6 +101,26 @@ public sealed class InstallerLauncherTests
         var lines = PathUsesInsideBlocks(bad, out int blocks);
         Assert.Equal([4], lines);
         Assert.Equal(1, blocks);
+    }
+
+    [Theory]
+    [InlineData("if 1==1 (echo \"%~dp0\")")]
+    [InlineData("if 1==1 (echo %~dp0)")]
+    [InlineData("if 1==1 (echo a) else (echo \"%~f0\")")]
+    [InlineData("echo (see \"%~dp0\")")]
+    public void Detector_PathAfterAnOpenBracketOnTheSameLine_IsFlagged(string line)
+    {
+        Assert.Equal([2], PathUsesInsideBlocks("@echo off\r\n" + line + "\r\n", out _));
+    }
+
+    [Theory]
+    [InlineData("if exist \"%~dp0x\" (echo hi)")]
+    [InlineData("(echo a) & echo \"%~dp0\"")]
+    [InlineData("echo \"(\" \"%~dp0\"")]
+    [InlineData("echo \"%~dp0\"")]
+    public void Detector_PathBeforeOrAfterClosedOrQuotedBrackets_IsNotFlagged(string line)
+    {
+        Assert.Empty(PathUsesInsideBlocks("@echo off\r\n" + line + "\r\n", out _));
     }
 
     [Fact]
@@ -198,6 +235,109 @@ public sealed class InstallerLauncherTests
         Assert.Contains(body, l => Regex.IsMatch(l.Trim(), @"^(exit\s+/b\s+1|goto\s+:?\w+)$", RegexOptions.IgnoreCase));
     }
 
+    // Follows the file from a line the way cmd.exe does: runs on through label lines, takes an unconditional goto, skips lines that start with `if`, and stops at the first
+    // `exit /b N`. Returns N (or -1 when the flow ends or loops) and whether a `pause` was passed on the way.
+    private static (int Exit, bool Paused) Follow(string[] lines, int start)
+    {
+        bool paused = false;
+        for (int i = start, steps = 0; i < lines.Length && steps < 200; i++, steps++)
+        {
+            string line = lines[i].Trim();
+            if (line.Equals("pause", StringComparison.OrdinalIgnoreCase)) paused = true;
+            var exit = Regex.Match(line, @"^exit\s+/b\s+(\d+)$", RegexOptions.IgnoreCase);
+            if (exit.Success) return (int.Parse(exit.Groups[1].Value), paused);
+            var jump = Regex.Match(line, @"^goto\s+:(\w+)$", RegexOptions.IgnoreCase);
+            if (jump.Success)
+            {
+                i = Array.FindIndex(lines, l => l.Trim().Equals(":" + jump.Groups[1].Value, StringComparison.OrdinalIgnoreCase));
+                if (i < 0) return (-1, paused);
+            }
+        }
+        return (-1, paused);
+    }
+
+    private static int LabelAt(string[] lines, string label) => Array.FindIndex(lines, l => l.Trim().Equals(":" + label, StringComparison.OrdinalIgnoreCase));
+
+    [Theory]
+    [InlineData("no_folder")]
+    [InlineData("install_failed")]
+    [InlineData("verify_failed")]
+    [InlineData("no_rights")]
+    [InlineData("end_fail")]
+    public void File_EveryFailurePath_PausesThenExitsWithOne(string label)
+    {
+        string[] lines = Lines(File.ReadAllText(CmdFile));
+        int at = LabelAt(lines, label);
+        Assert.True(at >= 0, $"the file has no label :{label}");
+        var (exit, paused) = Follow(lines, at);
+        Assert.True(exit == 1, $"following :{label} to its end gives exit /b {exit}, not exit /b 1 (a failed install must not report success)");
+        Assert.True(paused, $":{label} reaches its exit without a pause, so a double-clicked window would close before the message can be read");
+    }
+
+    [Fact]
+    public void File_SuccessPath_PausesThenExitsWithZero()
+    {
+        string[] lines = Lines(File.ReadAllText(CmdFile));
+        int at = Array.FindIndex(lines, l => l.Contains("SiteBlock is installed and running", StringComparison.Ordinal));
+        Assert.True(at >= 0, "the file has no success line");
+        var (exit, paused) = Follow(lines, at);
+        Assert.True(exit == 0, $"after the success line the file ends with exit /b {exit}, not exit /b 0");
+        Assert.True(paused, "the success path reaches its exit without a pause, so the window would close before the results can be read");
+    }
+
+    [Fact]
+    public void File_PushdCheckLabelEndsInExitOne()
+    {
+        string[] lines = Lines(File.ReadAllText(CmdFile));
+        int pushd = Array.FindIndex(lines, l => Regex.IsMatch(l.Trim(), @"^pushd\s", RegexOptions.IgnoreCase));
+        string check = lines.Skip(pushd + 1).First(l => l.Trim().Length > 0 && !IsRem(l)).Trim();
+        var jump = Regex.Match(check, @"goto\s+:?(\w+)\s*$", RegexOptions.IgnoreCase);
+        Assert.True(jump.Success, "the pushd check does not jump to a label");
+        Assert.Equal(1, Follow(lines, LabelAt(lines, jump.Groups[1].Value)).Exit);
+    }
+
+    // Reading can show the wiring of the hand-off, not that Windows really shows the prompt or that the new window works; the real prompt is not tested.
+    [Fact]
+    public void File_ElevationHandOff_StartsItselfAgainThroughStartProcessRunAsWithThePathInAVariable()
+    {
+        string[] lines = Lines(File.ReadAllText(CmdFile));
+        var starts = lines.Select((text, i) => (text, i)).Where(x => !IsRem(x.text) && x.text.Contains("Start-Process", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.True(starts.Count == 1, $"expected exactly one Start-Process line, found {starts.Count}");
+        string start = starts[0].text;
+        Assert.Matches(@"^\s*powershell\b", start);
+        Assert.Contains("-Verb RunAs", start);
+        Assert.Contains("-FilePath $env:SB_SELF", start);
+        Assert.Contains("$env:SB_NEXT", start);
+        Assert.False(PathUse.IsMatch(start.Replace("$env:SB_SELF", "")), "the Start-Process line holds the path as text instead of through the variable");
+        int self = Array.FindIndex(lines, l => l.Trim().Equals("set \"SB_SELF=%~f0\"", StringComparison.OrdinalIgnoreCase));
+        Assert.True(self >= 0 && self < starts[0].i, "SB_SELF must be set to the file's own full path (%~f0, in quotation marks) before Start-Process");
+        // The start-again is only reached when the file has no rights: the fltmc check jumps to the label that holds it.
+        int not = LabelAt(lines, "not_elevated");
+        Assert.True(not >= 0 && not < starts[0].i, "Start-Process is not in the not-elevated part of the file");
+        Assert.Contains(lines, l => Regex.IsMatch(l.Trim(), @"^if\s+errorlevel\s+1\s+goto\s+:not_elevated$", RegexOptions.IgnoreCase));
+    }
+
+    [Fact]
+    public void File_ACopyStartedAgainThatStillHasNoRights_DoesNotAskAgain()
+    {
+        string[] lines = Lines(File.ReadAllText(CmdFile));
+        int start = Array.FindIndex(lines, l => !IsRem(l) && l.Contains("Start-Process", StringComparison.OrdinalIgnoreCase));
+        int not = LabelAt(lines, "not_elevated");
+        Assert.True(not >= 0 && start > not);
+        // Both words of the first argument must jump to :no_rights between the label and the request.
+        foreach (string word in new[] { "--elevated", "--elevated-built" })
+        {
+            int guard = Array.FindIndex(lines, not, start - not, l => Regex.IsMatch(l.Trim(), $@"^if\s+/i\s+""%SB_ARG%""==""{Regex.Escape(word)}""\s+goto\s+:no_rights$", RegexOptions.IgnoreCase));
+            Assert.True(guard >= 0, $"no line between :not_elevated and Start-Process sends a copy started with {word} to :no_rights");
+        }
+        int noRights = LabelAt(lines, "no_rights");
+        var body = lines.Skip(noRights + 1).TakeWhile(l => !l.TrimStart().StartsWith(':')).ToList();
+        Assert.DoesNotContain(body, l => l.Contains("Start-Process", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(body, l => l.Contains("needs administrator rights", StringComparison.OrdinalIgnoreCase));
+        // SB_ARG must come from the first argument.
+        Assert.Contains(lines, l => l.Trim().Equals("set \"SB_ARG=%~1\"", StringComparison.OrdinalIgnoreCase));
+    }
+
     // --- Windows only: the file run the way a double-click runs it ---
 
     private const string StandInOk = "Add-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'marker.txt') -Value ('{0} ' + $PSScriptRoot)\nexit {1}\n";
@@ -214,6 +354,10 @@ public sealed class InstallerLauncherTests
         return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
+    // Where "Run as administrator" starts the file: C:\Windows\System32. The runs start here, not in the package folder, so a file that stopped changing into its own folder (pushd) or
+    // used paths relative to the current folder would fail. The success test also runs from the package folder, the way a plain double-click starts it.
+    private static string SystemFolder => Environment.GetFolderPath(Environment.SpecialFolder.System);
+
     // The tree for one run: <temp>\<unique>\<name>\SiteBlock\ with the real file and the two stand-in scripts. `root` is deleted by the caller.
     private static string MakePackage(TempFolder root, string folderName, int installExit, int verifyExit)
     {
@@ -228,13 +372,13 @@ public sealed class InstallerLauncherTests
     }
 
     // Runs the file as `cmd.exe /d /c ""<path>""` with input closed (so the closing pause ends) and returns exit code and everything printed. Kills the tree and fails after the limit.
-    private static (int Exit, string Output) RunLikeDoubleClick(string package, string folderName, string extraArguments = "", double seconds = 120)
+    private static (int Exit, string Output) RunLikeDoubleClick(string package, string folderName, string extraArguments = "", double seconds = 120, string? workingDirectory = null)
     {
         string file = Path.Combine(package, "Install SiteBlock.cmd");
         var info = new ProcessStartInfo("cmd.exe")
         {
             Arguments = extraArguments.Length == 0 ? $"/d /c \"\"{file}\"\"" : $"/d /c \"\"{file}\" {extraArguments}\"",
-            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, WorkingDirectory = package,
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, WorkingDirectory = workingDirectory ?? SystemFolder,
         };
         var text = new StringBuilder();
         object gate = new();
@@ -283,19 +427,71 @@ public sealed class InstallerLauncherTests
     public void Run_FromFolderNamedLike_InstallsAndRunsBothStandInScriptsFromThatFolder(string folderName)
     {
         RequireElevatedOrSkipped();
+        foreach (bool fromPackageFolder in new[] { false, true })
+        {
+            string where = fromPackageFolder ? folderName + " (started in the package folder)" : folderName + " (started in System32)";
+            using var root = new TempFolder();
+            string package = MakePackage(root, folderName, installExit: 0, verifyExit: 0);
+            var (exit, output) = RunLikeDoubleClick(package, where, workingDirectory: fromPackageFolder ? package : null);
+
+            Require(!output.Contains("was unexpected at this time", StringComparison.OrdinalIgnoreCase), where, "cmd.exe stopped the file: 'was unexpected at this time'", exit, output);
+            Require(exit == 0, where, "the file did not exit with 0", exit, output);
+            foreach (string step in new[] { "=== Step 1 of 3", "=== Step 2 of 3", "=== Step 3 of 3", "SiteBlock is installed and running" }) Require(output.Contains(step), where, $"the output lacks '{step}'", exit, output);
+
+            string[] marker = MarkerLines(package);
+            string scripts = Path.Combine(package, "scripts");
+            Require(marker.Length == 2, where, $"the marker file holds {marker.Length} lines instead of 2 (one per stand-in script)", exit, output);
+            Require(marker.Length == 2 && marker[0].Equals("install " + scripts, StringComparison.OrdinalIgnoreCase), where, $"install.ps1 did not run from '{scripts}' (marker: {string.Join(" | ", marker)})", exit, output);
+            Require(marker.Length == 2 && marker[1].Equals("verify " + scripts, StringComparison.OrdinalIgnoreCase), where, $"verify-install.ps1 did not run second from '{scripts}' (marker: {string.Join(" | ", marker)})", exit, output);
+        }
+    }
+
+    // The "downloaded from the internet" mark (the Zone.Identifier alternate data stream) is removed from the files in the package folder, nested ones too, and from nothing outside it.
+    [ElevatedStreamsFact]
+    public void Run_RemovesTheDownloadMarkOnlyFromFilesInThePackageFolder()
+    {
+        RequireElevatedOrSkipped();
         using var root = new TempFolder();
-        string package = MakePackage(root, folderName, installExit: 0, verifyExit: 0);
-        var (exit, output) = RunLikeDoubleClick(package, folderName);
+        string package = MakePackage(root, "SiteBlock-Windows (1)", installExit: 0, verifyExit: 0);
+        string sibling = Path.Combine(Path.GetDirectoryName(package)!, "Sibling");
+        string parentFile = Path.Combine(Path.GetDirectoryName(package)!, "parent.txt");
+        Directory.CreateDirectory(Path.Combine(package, "nested"));
+        Directory.CreateDirectory(sibling);
+        string[] inside = [Path.Combine(package, "readme.txt"), Path.Combine(package, "nested", "deep.txt")];
+        string[] outside = [Path.Combine(sibling, "outside.txt"), parentFile];
+        foreach (string file in inside.Concat(outside))
+        {
+            File.WriteAllText(file, "x");
+            File.WriteAllText(file + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+            Assert.True(HasMark(file), "setup: the mark was not written to " + file);
+        }
+        var (exit, output) = RunLikeDoubleClick(package, "SiteBlock-Windows (1)");
+        Require(exit == 0, "SiteBlock-Windows (1)", "the file did not exit with 0", exit, output);
+        foreach (string file in inside) Require(!HasMark(file), "SiteBlock-Windows (1)", $"the download mark is still on {Path.GetRelativePath(package, file)} inside the package folder", exit, output);
+        foreach (string file in outside) Require(HasMark(file), "SiteBlock-Windows (1)", $"the download mark was removed from {Path.GetFileName(file)}, which is outside the package folder", exit, output);
+    }
 
-        Require(!output.Contains("was unexpected at this time", StringComparison.OrdinalIgnoreCase), folderName, "cmd.exe stopped the file: 'was unexpected at this time'", exit, output);
-        Require(exit == 0, folderName, "the file did not exit with 0", exit, output);
-        foreach (string step in new[] { "=== Step 1 of 3", "=== Step 2 of 3", "=== Step 3 of 3", "SiteBlock is installed and running" }) Require(output.Contains(step), folderName, $"the output lacks '{step}'", exit, output);
+    private static bool HasMark(string file)
+    {
+        try { return File.ReadAllText(file + ":Zone.Identifier").Contains("ZoneId", StringComparison.OrdinalIgnoreCase); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
 
-        string[] marker = MarkerLines(package);
-        string scripts = Path.Combine(package, "scripts");
-        Require(marker.Length == 2, folderName, $"the marker file holds {marker.Length} lines instead of 2 (one per stand-in script)", exit, output);
-        Require(marker.Length == 2 && marker[0].Equals("install " + scripts, StringComparison.OrdinalIgnoreCase), folderName, $"install.ps1 did not run from '{scripts}' (marker: {string.Join(" | ", marker)})", exit, output);
-        Require(marker.Length == 2 && marker[1].Equals("verify " + scripts, StringComparison.OrdinalIgnoreCase), folderName, $"verify-install.ps1 did not run second from '{scripts}' (marker: {string.Join(" | ", marker)})", exit, output);
+    // True when the temporary folder's drive can hold alternate data streams (NTFS can, a RAM disk or FAT drive cannot).
+    internal static bool TempHoldsAlternateStreams()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "sbads-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(folder);
+            string file = Path.Combine(folder, "probe.txt");
+            File.WriteAllText(file, "x");
+            File.WriteAllText(file + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+            return HasMark(file);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
+        finally { try { Directory.Delete(folder, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
     [ElevatedTheory]
@@ -359,6 +555,18 @@ public sealed class ElevatedTheoryAttribute : TheoryAttribute
         bool onGitHub = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true";
         if (!OperatingSystem.IsWindows()) Skip = "runs Install SiteBlock.cmd with cmd.exe, which exists only on Windows";
         else if (!onGitHub && !InstallerLauncherTests.IsElevated()) Skip = "needs an elevated process: without administrator rights Install SiteBlock.cmd asks Windows for them, a prompt nobody can answer";
+    }
+}
+
+// A fact that runs like ElevatedTheory and is skipped, with the reason, when the temporary folder cannot hold alternate data streams.
+public sealed class ElevatedStreamsFactAttribute : FactAttribute
+{
+    public ElevatedStreamsFactAttribute()
+    {
+        bool onGitHub = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true";
+        if (!OperatingSystem.IsWindows()) Skip = "runs Install SiteBlock.cmd with cmd.exe, which exists only on Windows";
+        else if (!onGitHub && !InstallerLauncherTests.IsElevated()) Skip = "needs an elevated process: without administrator rights Install SiteBlock.cmd asks Windows for them, a prompt nobody can answer";
+        else if (!InstallerLauncherTests.TempHoldsAlternateStreams()) Skip = "the temporary folder's drive cannot hold alternate data streams (needs NTFS), so the download mark cannot be written to test its removal";
     }
 }
 
