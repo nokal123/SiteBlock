@@ -351,3 +351,23 @@ The user set an autonomous overnight goal on 2026-10-06 ("make the decisions you
 - Waived: the user turned comprehension gates off for SiteBlock.
 
 ---
+
+## 2026-12-22 — Windows: Install SiteBlock.cmd runs from a folder with brackets in its name
+
+**Implemented:**
+- Cause: a person downloaded the package a second time and reported that running `Install SiteBlock.cmd` opened nothing. A second download is saved as `SiteBlock-Windows (1).zip` and unzips to a folder named `SiteBlock-Windows (1)`. The file printed its own path (`%~dp0`) without quotation marks inside a bracketed `if ( ... )` block. `cmd.exe` puts the path into the text before it reads the block, read the `)` of `(1)` as the end of the block, and stopped the whole file with "\SiteBlock\ was unexpected at this time." before it showed anything. GitHub's Windows run of 2ce58d2, with the tests and the unfixed file, showed exactly that message with exit code 255 for the two folder names that hold brackets, while plain names and names with spaces, an ampersand or an apostrophe worked.
+- Fix: in `windows/Install SiteBlock.cmd` the `pushd` check jumps to a label, `:no_folder`, which prints the message with the path inside quotation marks. The file uses its own path only inside quotation marks and never inside a bracketed block.
+- `windows/scripts/e2e.ps1` has a new check, `Test-InstallerFileFromSecondDownload`: it copies the unzipped package to `SiteBlock-Windows (1)\SiteBlock` and runs the file there with `cmd.exe /c`, the way a double-click does. It is the first check that runs the file itself; every other install runs `install.ps1` directly, which is why this was never caught.
+- Tests: `InstallerLauncherTests` in `windows/tests/SiteBlock.Integration.Tests/Release/`. On every system it reads the file: no path use inside a bracketed block (one-line blocks included), every path use inside quotation marks, CRLF line endings, each failure path ends in `pause` and `exit /b 1`, and the hand-off to administrator rights is wired as designed. On Windows it runs the real file with stand-in scripts from six folder names, started in `C:\Windows\System32` as "Run as administrator" does, and checks that the download mark is removed only inside the package folder. One audit with 22 mutants led to the one fix round. GitHub's Windows run of ae163a0 passed: every test project and 31/31 end-to-end checks.
+- Audit findings left open: folder names with `%`, `^`, `!` or characters outside ASCII are not covered by the design or the tests; the real prompt for administrator rights cannot be answered by a test; the repository mode of the file, which builds first, is not run; the additions of the fix round were not mutation-tested.
+
+**User's summary:**
+> Gate waived for this project (user decision, 2026-10-13).
+
+**Gaps found:**
+- Not assessed (gate waived).
+
+**Resolution:**
+- Waived: the user turned comprehension gates off for SiteBlock.
+
+---
