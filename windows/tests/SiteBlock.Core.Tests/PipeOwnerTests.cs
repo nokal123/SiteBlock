@@ -54,4 +54,25 @@ public sealed class PipeOwnerTests
     [InlineData("SY")]
     [InlineData("BA")]
     public void IsTrustedSid_SddlShortNames_AreNotTrusted(string name) => Assert.False(PipeOwner.IsTrustedSid(name));
+
+    // Refusal: the three-way decision. 06-windows.md § PipeServer: an owner that cannot be read is NotRunning, SYSTEM and Administrators proceed (no refusal), any other readable owner is Untrusted.
+    [Fact]
+    public void Refusal_NoReadableOwner_IsNotRunning() => Assert.Equal(ClientError.NotRunning, PipeOwner.Refusal(null));
+
+    [Theory]
+    [InlineData("S-1-5-18")]
+    [InlineData("S-1-5-32-544")]
+    public void Refusal_TrustedOwner_IsNoRefusal(string sid) => Assert.Null(PipeOwner.Refusal(sid));
+
+    [Theory]
+    [InlineData("S-1-5-21-1111111111-2222222222-3333333333-1001")]
+    [InlineData("S-1-5-32-545")]
+    [InlineData("S-1-5-19")]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("S-1-5-18 ")]
+    [InlineData(" S-1-5-32-544")]
+    [InlineData("s-1-5-18")]
+    [InlineData("s-1-5-32-544")]
+    public void Refusal_AnyOtherReadableOwner_IsUntrustedNotNotRunning(string sid) => Assert.Equal(ClientError.Untrusted, PipeOwner.Refusal(sid));
 }

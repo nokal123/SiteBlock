@@ -77,13 +77,7 @@ public sealed class DaemonClient
         await ConnectAsync(pipe, ct).ConfigureAwait(false);
         // On Windows nothing is sent, and above all no password, until the pipe is known to have been created by SYSTEM or an administrator. This holds for every pipe,
         // including one named by SITEBLOCK_PIPE, because any program running as the person can set that variable for the tray app and the command line.
-        if (OperatingSystem.IsWindows())
-        {
-            string? owner = PipeOwner.ReadOwnerSid(pipe);
-            // An owner that cannot be read says nothing about who is answering, so it is reported like a service that is not there. A readable owner that is not trusted is another program.
-            if (owner is null) throw new DaemonClientException(ClientError.NotRunning);
-            if (!PipeOwner.IsTrustedSid(owner)) throw new DaemonClientException(ClientError.Untrusted);
-        }
+        if (OperatingSystem.IsWindows() && PipeOwner.Refusal(PipeOwner.ReadOwnerSid(pipe)) is { } refusal) throw new DaemonClientException(refusal);
 
         // The reply timer starts once connected. Cancelling it by timeout is told apart from the caller's own cancel below.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -213,6 +207,13 @@ internal static class PipeOwner
     /// and SiteBlock does not defend against those.
     /// </summary>
     public static bool IsTrustedSid(string? ownerSid) => ownerSid is SystemSid or AdministratorsSid;
+
+    /// <summary>
+    /// Why the client must not send anything to a pipe with this owner, or null when the owner is trusted and the request may be sent. An owner that could not be read (null) says
+    /// nothing about who is answering, so it is reported like a service that is not there (<see cref="ClientError.NotRunning"/>). A readable owner that is not trusted means another
+    /// program created the pipe (<see cref="ClientError.Untrusted"/>).
+    /// </summary>
+    public static ClientError? Refusal(string? ownerSid) => ownerSid is null ? ClientError.NotRunning : IsTrustedSid(ownerSid) ? null : ClientError.Untrusted;
 
     /// <summary>The security ID of the connected pipe's owner, such as "S-1-5-32-544", or null when it cannot be read (the pipe is not connected, or the connection lacks the "read permissions" right).</summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]

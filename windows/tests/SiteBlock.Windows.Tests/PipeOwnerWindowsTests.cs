@@ -299,4 +299,62 @@ public sealed class DaemonClientOwnerCheckTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => WithPipeVariable("sbstandin-restore-check", () => throw new InvalidOperationException("boom")));
         Assert.Equal(before, Environment.GetEnvironmentVariable("SITEBLOCK_PIPE"));
     }
+
+    // The sandbox form of SITEBLOCK_PIPE: an absolute path, which the client turns into the sandbox pipe name with PipeNames.FromSandboxPath, as a sandbox service does for itself.
+    private static string SandboxPipePath() => Path.Combine(Path.GetTempPath(), "sbstandin-" + Guid.NewGuid().ToString("N"), "siteblock.pipe");
+
+    [Fact]
+    public async Task SendAsync_SandboxPathInSiteblockPipeVariableOwnedByTheTestsOwnUser_ThrowsUntrustedAndTheStandInReceivesNoBytes()
+    {
+        string path = SandboxPipePath();
+        await WithPipeVariable(path, () => AssertUserOwnedStandInIsRefusedAsync(PipeNames.FromSandboxPath(path), () => new DaemonClient()));
+    }
+
+    [ElevatedFact]
+    public async Task SendAsync_SandboxPathInSiteblockPipeVariableOwnedByAdministrators_SendsTheRequestLineAndReturnsTheReply()
+    {
+        string path = SandboxPipePath();
+        await WithPipeVariable(path, () => AssertAdministratorsOwnedStandInIsAnsweredAsync(PipeNames.FromSandboxPath(path), () => new DaemonClient()));
+    }
+
+    // A stand-in that withholds the "read permissions" right. A pipe's owner gets that right implicitly, unless the access list has an entry for OWNER RIGHTS (S-1-3-4); this one does, and it
+    // gives OWNER RIGHTS and Authenticated Users only the four rights without read permissions and grants nothing to Administrators or SYSTEM. 06-windows.md § PipeServer: the client's connection
+    // then fails, the client reports NotRunning, and nothing is sent.
+    private static NamedPipeServerStream CreateWithoutReadPermissions(string name)
+    {
+        const PipeAccessRights withoutReadPermissions = PipeAccessRights.ReadData | PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes | PipeAccessRights.ReadExtendedAttributes;
+        var security = new PipeSecurity();
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-3-4"), withoutReadPermissions, AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null), withoutReadPermissions, AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
+    }
+
+    [Fact]
+    public async Task SendAsync_StandInThatWithholdsTheReadPermissionsRight_ThrowsNotRunningAndTheStandInReceivesNoConnection()
+    {
+        string name = RandomName();
+        await WithPipeVariable(null, async () =>
+        {
+            // Controls on one stand-in: the client's five rights are refused with access denied, and the four rights without read permissions connect. So the NotRunning below is the missing right and nothing else.
+            using (var control = CreateWithoutReadPermissions(name))
+            {
+                using var five = new NamedPipeClientStream(".", name, ClientRights, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => five.ConnectAsync(5000));
+                var accepted = control.WaitForConnectionAsync();
+                using var four = new NamedPipeClientStream(".", name, PipeAccessRights.ReadData | PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes | PipeAccessRights.ReadExtendedAttributes, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
+                await four.ConnectAsync(5000);
+                await accepted;
+            }
+            using var server = CreateWithoutReadPermissions(name);
+            using var stop = new CancellationTokenSource();
+            var waiting = server.WaitForConnectionAsync(stop.Token);
+
+            var e = await Assert.ThrowsAsync<DaemonClientException>(() => new DaemonClient(name).SendAsync(SecretRequest()));
+
+            Assert.Equal(ClientError.NotRunning, e.Error);
+            // The stand-in never saw a connection, so it received nothing.
+            Assert.False(waiting.IsCompleted);
+            stop.Cancel();
+        });
+    }
 }
