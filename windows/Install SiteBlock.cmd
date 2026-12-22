@@ -9,15 +9,13 @@ rem The same file works in two places. Inside the package from GitHub, the progr
 rem repository (where SiteBlock.sln sits next to this file), it first builds the programs with scripts\build.ps1,
 rem which needs the .NET 10 SDK.
 setlocal
+rem This file uses its own folder path only inside quotation marks and never inside a bracketed block. cmd.exe reads a ")" in
+rem unquoted text as the end of a block and an "&" as the start of another command, and it stops the whole file when that leaves
+rem text it cannot read. A second download unzips to a folder named "SiteBlock-Windows (1)", so such a path is common.
 rem pushd works for a network folder too (it gives the folder a temporary drive letter), where cd cannot. When it fails, nothing
 rem below may run, because the window would still be in C:\Windows\System32.
 pushd "%~dp0"
-if errorlevel 1 (
-    echo SiteBlock cannot open its own folder: %~dp0
-    echo Copy the SiteBlock folder to this PC, for example to Downloads, and run it from there.
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto :no_folder
 set "SB_DIR=%CD%"
 
 rem The first argument says whether this copy was started again by the part below: --elevated, or --elevated-built
@@ -89,6 +87,12 @@ goto :end_fail
 echo.
 echo SiteBlock needs administrator rights to install, and Windows did not give them.
 echo Right-click "Install SiteBlock.cmd", choose "Run as administrator", and answer Yes.
+goto :end_fail
+
+:no_folder
+echo SiteBlock cannot open its own folder:
+echo "%~dp0"
+echo Copy the SiteBlock folder to this PC, for example to Downloads, and run it from there.
 goto :end_fail
 
 :end_fail

@@ -124,11 +124,13 @@ public sealed class InstallerLauncherTests
     }
 
     [Fact]
-    public void Detector_RealFile_ParsesBlocksSoTheChecksBelowAreNotVacuous()
+    public void Detector_RealFile_IsReadAndHasPathUsesSoTheChecksBelowAreNotVacuous()
     {
         string text = File.ReadAllText(CmdFile);
-        PathUsesInsideBlocks(text, out int blocks);
-        Assert.True(blocks >= 1, "no bracketed block was found in the real file, so the block check below would pass without looking at anything");
+        // The design does not require the file to hold a bracketed block (it only says the path is never used inside one), so a block is not required here. The checks are proven
+        // non-vacuous by the inline samples above and by this guard: the real file is read, has many lines, and the detector finds the path uses on them.
+        Assert.True(Lines(text).Length > 20, "the real file was read as fewer than 20 lines");
+        Assert.True(UnquotedPathUses("echo %~dp0", onlyEcho: true).Count == 1, "the detector no longer flags a bare path");
         Assert.True(Lines(text).Count(line => PathUse.IsMatch(line)) >= 5, "the detector finds fewer than five uses of the file's own path in the real file");
     }
 
