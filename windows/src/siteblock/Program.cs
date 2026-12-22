@@ -356,7 +356,7 @@ internal static class Program
     private static bool HasPath(string text) => PathRuleParser.Split(text).Path is not null;
 
     /// <summary>
-    /// Blocks each given site with one request per site, keeps going after a failure, and exits 1 if any failed (or 2 at once when the service is not running).
+    /// Blocks each given site with one request per site, keeps going after a failure, and exits 1 if any failed (or 2 at once when the service is not running or another program holds its pipe).
     /// A path after the name blocks only that part; --whole-site blocks the whole site. When no password is set yet, it first asks for one and sets it.
     /// </summary>
     private static int RunAdd(List<string> arguments)
@@ -378,7 +378,7 @@ internal static class Program
             var (response, code) = Send(new Request(command, Domain: site), sites.Count > 1 ? $"{site}: " : "");
             if (response is null)
             {
-                // A missing service will not come back during this command.
+                // A missing service will not come back during this command, and neither will one whose pipe another program holds.
                 if (code == ExitCode.NotRunning) return code;
                 anyFailed = true;
             }

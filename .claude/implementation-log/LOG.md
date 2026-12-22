@@ -328,3 +328,26 @@ The user set an autonomous overnight goal on 2026-10-06 ("make the decisions you
 - Waived: the user turned comprehension gates off for SiteBlock.
 
 ---
+
+## 2026-12-22 — Windows: the owner check covers every pipe, and a pipe another program created has its own message
+
+**Implemented:**
+- Environment variable gap: `DaemonClient.SendAsync` in `windows/src/SiteBlock.Core/DaemonClient.cs` reads the pipe's owner for every pipe on Windows, including a sandbox pipe and one named by `SITEBLOCK_PIPE`. A program running as the person can set that variable for the tray app and the command line, so a check that covered only the pipe named `siteblock` let such a program receive a typed password on a pipe of its own.
+- Own error: `PipeOwner.Refusal` decides what an owner means. An owner that cannot be read gives `NotRunning`. A readable owner other than SYSTEM or the Administrators group gives the new `ClientError.Untrusted`, with the sentence "Another program is answering in place of the SiteBlock service." Nothing is sent in either case.
+- Command line: `Send` in `windows/src/siteblock/Program.cs` exits 2 for `Untrusted` and prints a second line, "Nothing was sent to it, so nothing you typed was shared.", because some commands ask for the password before they connect.
+- Panel: `DaemonConnection.AnotherProgramAnswers` (`windows/src/SiteBlock.AppLogic/Feedback.cs`) is set in `StatusModel.ApplyFailure`, and `PanelModel.UnreachableExplanation` and `UnreachableRepair` choose the "not running" screen's two lines from it. The second form says nothing was sent and tells the person to restart the PC.
+- Consequence: on Windows a client accepts a sandbox service only when that service runs elevated, because only then is its pipe owned by Administrators. GitHub's Windows machine runs the tests elevated, and a new test pins that a pipe created there with the service's access list and no owner named has Administrators as its owner. `SandboxDaemon.WaitUntilReady` in the integration tests stops at once on `Untrusted` and says to run the tests from an elevated terminal.
+- Tests: `PipeOwnerTests` (the `Refusal` cases), `ClientErrorSentenceTests`, `UntrustedScreenTests`, `CliServiceLostMidAddTests`, `CliUntrustedWindowsTests`, and in `PipeOwnerWindowsTests` the `ReadOwnerSid` tests and the stand-in pipes reached by the name `siteblock`, by a name passed to the client, and by `SITEBLOCK_PIPE` as a bare name, a full pipe address and a sandbox path. One audit with 15 mutants: 13 were killed on the Mac, and the other 2 are in the command line's `Untrusted` branch, which only the Windows-only test reaches. GitHub's Windows run of 9ab496f passed: every test project and 30/30 end-to-end checks.
+- Audit findings left open: nothing checks the client's impersonation level; no test goes from the real client through to the panel model; the command line's `Untrusted` handling is tested for `status`, `add` and `unblock` only; an `add` with several sites that meets `Untrusted` after its first site is covered only by the `NotRunning` form of the same test; the WPF view `SimpleScreens.cs` has no test.
+- Found and not changed: the Mac client reads `SITEBLOCK_SOCKET` from the environment and does not check who is on the other end of the socket (`Sources/SiteBlockCore/DaemonClient.swift`).
+
+**User's summary:**
+> Gate waived for this project (user decision, 2026-10-13).
+
+**Gaps found:**
+- Not assessed (gate waived).
+
+**Resolution:**
+- Waived: the user turned comprehension gates off for SiteBlock.
+
+---

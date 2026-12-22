@@ -2,7 +2,7 @@ using SiteBlock.Core;
 
 namespace SiteBlock.AppLogic;
 
-/// <summary>Sends one request to the SiteBlock service and returns its response. Every failure to get a response is a <see cref="DaemonClientException"/> (not running, timeout, or a reply that could not be read).</summary>
+/// <summary>Sends one request to the SiteBlock service and returns its response. Every failure to get a response is a <see cref="DaemonClientException"/> (not running, another program answering in the service's place, timeout, or a reply that could not be read).</summary>
 public interface IDaemonClient
 {
     /// <summary>Sends <paramref name="request"/> and returns the service's response, or throws <see cref="DaemonClientException"/>. It never blocks the calling thread.</summary>

@@ -215,7 +215,7 @@ public sealed class StatusModel : ObservableModel, IDisposable
                     if (response.Ok && response.Status is { } status) ApplyStatus(status, order, reply.ArrivedAt);
                     else ApplyFailure(response.Error ?? StatusRefusedText, order);
                 }
-                else ApplyFailure(reply.FailureText!, order, reply.ClientError == ClientError.Untrusted);
+                else ApplyFailure(reply.FailureText!, order, reply.ClientError);
             }).ConfigureAwait(false);
         }
         finally
@@ -320,7 +320,7 @@ public sealed class StatusModel : ObservableModel, IDisposable
             {
                 Show(reply.FailureText!, true, scope);
                 // Only "not running" and "another program answers" mean the connection is gone; a timeout on one command does not make the whole panel unusable.
-                if (reply.ClientError is ClientError.NotRunning or ClientError.Untrusted) ApplyFailure(reply.FailureText!, order, reply.ClientError == ClientError.Untrusted);
+                if (reply.ClientError is ClientError.NotRunning or ClientError.Untrusted) ApplyFailure(reply.FailureText!, order, reply.ClientError);
             }).ConfigureAwait(false);
             return false;
         }
@@ -393,14 +393,15 @@ public sealed class StatusModel : ObservableModel, IDisposable
     }
 
     /// <summary>
-    /// Marks the service unreachable with the sentence that says why, unless a newer reply was already applied. <paramref name="anotherProgramAnswers"/> is true when the cause
-    /// was another program holding the service's pipe, which the panel explains differently from a stopped service. Runs on the dispatcher.
+    /// Marks the service unreachable with the sentence that says why, unless a newer reply was already applied. <paramref name="cause"/> is the client's error, or null when
+    /// the service answered and refused. A cause of <see cref="ClientError.Untrusted"/> means another program holds the service's pipe, which the panel explains differently
+    /// from a stopped service; this is the one place that decides it. Runs on the dispatcher.
     /// </summary>
-    private void ApplyFailure(string text, long order, bool anotherProgramAnswers = false)
+    private void ApplyFailure(string text, long order, ClientError? cause = null)
     {
         if (order <= _lastAppliedRequest) return;
         _lastAppliedRequest = order;
-        Connection = DaemonConnection.NotRunning(text, anotherProgramAnswers);
+        Connection = DaemonConnection.NotRunning(text, anotherProgramAnswers: cause == ClientError.Untrusted);
         OnPropertyChanged(nameof(ServiceUnreachable));
     }
 
