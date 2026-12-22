@@ -372,7 +372,7 @@ function Test-StandardUserStatus {
     if ($created.ExitCode -ne 0) { throw "could not create the test account (net user exited $($created.ExitCode)): $($created.Text)" }
     try {
         $status = Invoke-ProgramAsUser $userName $userPassword $CliExe @('status')
-        # The probe runs as the same account: it says whether that account is an administrator, and reads the owner and the access list of the service's pipe.
+        # The probe script runs as the same account: it says whether that account is an administrator, and reads the owner and the access list of the service's pipe.
         $probeScript = @'
 $ErrorActionPreference = 'Stop'
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -391,9 +391,19 @@ try {
     $pipe.Dispose()
 }
 '@
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($probeScript))
-        $probe = Invoke-ProgramAsUser $userName $userPassword $WindowsPowerShell @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
-        $probeText = "probe exited $($probe.ExitCode): $($probe.Text)"
+        # The probe is run from a file in the Public folder, which every account can read. Windows limits the command line of a program started as another
+        # account to 1,024 characters, so the script cannot be passed on the command line. A probe that cannot run is reported in the text, not thrown,
+        # because the check is judged by "siteblock status" alone.
+        $probeFile = Join-Path $env:PUBLIC ("siteblock-e2e-probe-" + [guid]::NewGuid().ToString('N') + '.ps1')
+        try {
+            Set-Content -LiteralPath $probeFile -Value $probeScript -Encoding ASCII
+            $probe = Invoke-ProgramAsUser $userName $userPassword $WindowsPowerShell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $probeFile)
+            $probeText = "probe exited $($probe.ExitCode): $($probe.Text)"
+        } catch {
+            $probeText = "probe could not run: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+        }
         if ($status.ExitCode -ne 0) { throw "siteblock status run as an ordinary account exited $($status.ExitCode): $($status.Text) [$probeText]" }
         if ($status.StdOut -notmatch 'SiteBlock') { throw "siteblock status run as an ordinary account answered, but not with a status: $($status.Text) [$probeText]" }
         return "answered for an ordinary account [$probeText]"
