@@ -12,6 +12,8 @@ public enum ClientError
     Timeout,
     /// <summary>A reply arrived but was empty or not valid JSON for a response.</summary>
     BadResponse,
+    /// <summary>Windows only: the pipe was created by an account other than SYSTEM or an administrator, so another program is answering in place of the service and nothing was sent to it.</summary>
+    Untrusted,
 }
 
 /// <summary>The exception <see cref="DaemonClient"/> throws when a request fails; <see cref="Error"/> says why and <see cref="Exception.Message"/> is a sentence a person can read.</summary>
@@ -29,6 +31,7 @@ public sealed class DaemonClientException : Exception
         ClientError.NotRunning => "The SiteBlock service isn't running.",
         ClientError.Timeout => "The SiteBlock service did not answer in time.",
         ClientError.BadResponse => "The SiteBlock service sent a reply that could not be understood.",
+        ClientError.Untrusted => "Another program is answering in place of the SiteBlock service.",
         _ => "Could not talk to the SiteBlock service.",
     };
 }
@@ -72,8 +75,15 @@ public sealed class DaemonClient
 
         await using NamedPipeClientStream pipe = OpenPipe(_pipeName);
         await ConnectAsync(pipe, ct).ConfigureAwait(false);
-        // Nothing is sent, and above all no password, until the installed service's pipe is known to have been created by SYSTEM or an administrator.
-        if (_pipeName == PipeNames.Production && OperatingSystem.IsWindows() && !PipeOwner.IsTrusted(pipe)) throw new DaemonClientException(ClientError.NotRunning);
+        // On Windows nothing is sent, and above all no password, until the pipe is known to have been created by SYSTEM or an administrator. This holds for every pipe,
+        // including one named by SITEBLOCK_PIPE, because any program running as the person can set that variable for the tray app and the command line.
+        if (OperatingSystem.IsWindows())
+        {
+            string? owner = PipeOwner.ReadOwnerSid(pipe);
+            // An owner that cannot be read says nothing about who is answering, so it is reported like a service that is not there. A readable owner that is not trusted is another program.
+            if (owner is null) throw new DaemonClientException(ClientError.NotRunning);
+            if (!PipeOwner.IsTrustedSid(owner)) throw new DaemonClientException(ClientError.Untrusted);
+        }
 
         // The reply timer starts once connected. Cancelling it by timeout is told apart from the caller's own cancel below.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -185,7 +195,7 @@ public sealed class DaemonClient
 
 /// <summary>
 /// Checks who created a pipe, on Windows. The installed SiteBlock service runs as SYSTEM, and only it can create the pipe once it is running; but while the service restarts another
-/// program could create a pipe of the same name and wait for a typed password. Windows records an owner on every pipe when it is created, and reading that owner before sending
+/// program could create a pipe of the same name and wait for a typed password, and a program running as the person could point the client at a pipe of its own with SITEBLOCK_PIPE. Windows records an owner on every pipe when it is created, and reading that owner before sending
 /// anything closes the gap. The owner is read from the pipe itself, through the connection the client already holds, because that works for a program without administrator rights.
 /// Such a program is not allowed to open the service's process to ask which account runs it, and the tray app and most terminals run without administrator rights.
 /// </summary>
@@ -204,19 +214,19 @@ internal static class PipeOwner
     /// </summary>
     public static bool IsTrustedSid(string? ownerSid) => ownerSid is SystemSid or AdministratorsSid;
 
-    /// <summary>True only when the connected pipe's owner is SYSTEM or the Administrators group; any failure to read the owner counts as false, so nothing is sent.</summary>
+    /// <summary>The security ID of the connected pipe's owner, such as "S-1-5-32-544", or null when it cannot be read (the pipe is not connected, or the connection lacks the "read permissions" right).</summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public static bool IsTrusted(PipeStream pipe)
+    public static string? ReadOwnerSid(PipeStream pipe)
     {
         try
         {
             // Reading the owner needs only the "read permissions" right, which the service's pipe grants every signed-in user and the client asks for when it connects.
             var owner = pipe.GetAccessControl().GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
-            return IsTrustedSid(owner?.Value);
+            return owner?.Value;
         }
         catch (Exception)
         {
-            return false;
+            return null;
         }
     }
 }

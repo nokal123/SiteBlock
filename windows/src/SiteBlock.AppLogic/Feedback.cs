@@ -14,7 +14,8 @@ public enum ConnectionState
 /// <summary>The connection state plus, when the service could not be reached, the sentence that says why.</summary>
 /// <param name="State">Where the connection stands.</param>
 /// <param name="Message">The sentence to show for <see cref="ConnectionState.NotRunning"/>, such as "The SiteBlock service isn't running."; null otherwise.</param>
-public sealed record DaemonConnection(ConnectionState State, string? Message = null)
+/// <param name="AnotherProgramAnswers">True when the request failed because another program holds the service's pipe, so the panel explains that and not a stopped service.</param>
+public sealed record DaemonConnection(ConnectionState State, string? Message = null, bool AnotherProgramAnswers = false)
 {
     /// <summary>The state before any answer.</summary>
     public static DaemonConnection Connecting { get; } = new(ConnectionState.Connecting);
@@ -22,8 +23,8 @@ public sealed record DaemonConnection(ConnectionState State, string? Message = n
     /// <summary>The state after an answer.</summary>
     public static DaemonConnection Connected { get; } = new(ConnectionState.Connected);
 
-    /// <summary>The state after a failed status request, with its sentence.</summary>
-    public static DaemonConnection NotRunning(string message) => new(ConnectionState.NotRunning, message);
+    /// <summary>The state after a failed status request, with its sentence, and whether the cause was another program holding the service's pipe.</summary>
+    public static DaemonConnection NotRunning(string message, bool anotherProgramAnswers = false) => new(ConnectionState.NotRunning, message, anotherProgramAnswers);
 }
 
 /// <summary>Which part of the panel a message belongs to, so each message appears next to the control that caused it.</summary>

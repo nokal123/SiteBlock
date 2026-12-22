@@ -209,7 +209,8 @@
 - What is the same as the Mac and what differs → [06-windows.md](06-windows.md) § What Is the Same on Both Systems, § How Each Mac Piece Maps to Windows
 - Solution projects, which build on the Mac → [06-windows.md](06-windows.md) § Solution Layout
 - `siteblockd.exe` flags, sandbox refusal rules, service start detection, console user → [06-windows.md](06-windows.md) § Flags
-- Named pipe, its access list, how the caller is identified, how the client checks the pipe's owner before it sends anything (`PipeOwner`) → [06-windows.md](06-windows.md) § PipeServer
+- Named pipe, its access list, how the caller is identified, how the client checks the pipe's owner before it sends anything (`PipeOwner`), the `Untrusted` error and why `SITEBLOCK_PIPE` cannot bypass the check → [06-windows.md](06-windows.md) § PipeServer
+- The "not running" screen's second form, for a pipe another program created → [06-windows.md](06-windows.md) § Tray App (The panel)
 - Hosts file repair, `DataBasePath`, takeover → [06-windows.md](06-windows.md) § HostsEnforcer
 - Registry policy for Chrome, Edge, Brave and Firefox → [06-windows.md](06-windows.md) § SiteBlock.Core (Windows browser policy rules), § BrowserPolicyEnforcer
 - Why a running Windows browser keeps allowing a newly blocked site, the Local Group Policy copy (`Registry.pol`, `gpt.ini`), and the request that makes Windows apply it → [06-windows.md](06-windows.md) § BrowserPolicyEnforcer, § SiteBlock.Core (Local Group Policy rules)

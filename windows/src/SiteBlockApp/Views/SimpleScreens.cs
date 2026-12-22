@@ -28,12 +28,15 @@ internal sealed class ConnectingScreen : IScreenView
 }
 
 /// <summary>
-/// The screen shown when the service cannot be reached: a slashed shield, the reason, what stopping means, and the Windows repair step (run Install SiteBlock.cmd again), with a "Try again" button.
+/// The screen shown when the service cannot be reached: a slashed shield, the reason, what it means, and the repair step, with a "Try again" button. For a stopped service the repair step is
+/// to run Install SiteBlock.cmd again; when another program holds the service's pipe it is to restart the PC.
 /// </summary>
 internal sealed class NotRunningScreen : IScreenView
 {
     private readonly ViewContext _context;
     private readonly TextBlock _message = Ui.Text("", ThemeKeys.Text, Ui.HeadlineSize, FontWeights.SemiBold);
+    private readonly TextBlock _explanation = Ui.Text("", ThemeKeys.TextSecondary);
+    private readonly TextBlock _repair = Ui.Text("");
 
     /// <summary>Builds the screen.</summary>
     public NotRunningScreen(ViewContext context)
@@ -42,11 +45,9 @@ internal sealed class NotRunningScreen : IScreenView
         var header = new PanelHeader();
         header.Update(null, null);
         _message.TextAlignment = TextAlignment.Center;
-        TextBlock explanation = Ui.Text(PanelModel.NotRunningExplanation, ThemeKeys.TextSecondary);
-        explanation.TextAlignment = TextAlignment.Center;
-        TextBlock repair = Ui.Text(PanelModel.NotRunningRepair);
-        repair.TextAlignment = TextAlignment.Center;
-        SpacedStack body = Ui.Stack(12).With(SlashedShield(), _message, explanation, repair);
+        _explanation.TextAlignment = TextAlignment.Center;
+        _repair.TextAlignment = TextAlignment.Center;
+        SpacedStack body = Ui.Stack(12).With(SlashedShield(), _message, _explanation, _repair);
         body.Margin = new Thickness(16);
 
         var footer = new DockPanel { Margin = new Thickness(12, 6, 12, 6), LastChildFill = false };
@@ -59,11 +60,18 @@ internal sealed class NotRunningScreen : IScreenView
     /// <summary>The screen's root element.</summary>
     public FrameworkElement Root { get; }
 
-    /// <summary>Shows the current reason.</summary>
+    /// <summary>Shows the current reason, and the explanation and repair step that go with it.</summary>
     public void Update()
     {
-        string message = _context.Panel.NotRunningMessage;
-        if (_message.Text != message) _message.Text = message;
+        SetText(_message, _context.Panel.NotRunningMessage);
+        SetText(_explanation, _context.Panel.UnreachableExplanation);
+        SetText(_repair, _context.Panel.UnreachableRepair);
+    }
+
+    /// <summary>Changes a line's text only when it differs, so an unchanged screen is not laid out again.</summary>
+    private static void SetText(TextBlock block, string text)
+    {
+        if (block.Text != text) block.Text = text;
     }
 
     /// <summary>A large gray shield with a slash across it, like the tray icon when the service is down.</summary>

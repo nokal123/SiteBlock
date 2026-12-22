@@ -10,7 +10,7 @@ internal static class ExitCode
     public const int Success = 0;
     /// The service refused the command (or the input could not be used); the reason is printed to standard error.
     public const int Refused = 1;
-    /// The service is not running (the pipe does not exist or refuses the connection).
+    /// The service cannot be reached: the pipe does not exist or refuses the connection, or another program holds the pipe and nothing was sent to it.
     public const int NotRunning = 2;
     /// The command line was wrong.
     public const int Usage = 64;
@@ -171,9 +171,12 @@ internal static class Program
         return ExitCode.Usage;
     }
 
+    /// <summary>The second line printed when another program holds the service's pipe.</summary>
+    internal const string NothingSentText = "Nothing was sent to it, so nothing you typed was shared.";
+
     /// <summary>
-    /// Sends one request. Returns the response when the service accepted it; otherwise prints why and returns null with the exit code to use: 2 when the service is not running,
-    /// 1 for a refusal (the service's sentence) or any other connection problem.
+    /// Sends one request. Returns the response when the service accepted it; otherwise prints why and returns null with the exit code to use: 2 when the service is not running
+    /// or another program holds its pipe, 1 for a refusal (the service's sentence) or any other connection problem.
     /// </summary>
     private static (Response? Response, int Code) Send(Request request, string prefix = "")
     {
@@ -184,9 +187,12 @@ internal static class Program
             PrintError(prefix + (response.Error ?? "The SiteBlock service refused the command."));
             return (null, ExitCode.Refused);
         }
-        catch (DaemonClientException error) when (error.Error == ClientError.NotRunning)
+        catch (DaemonClientException error) when (error.Error is ClientError.NotRunning or ClientError.Untrusted)
         {
+            // Either way the service cannot be reached during this command: its pipe is missing, or another program holds the pipe and nothing was sent to it.
             PrintError(error.Message);
+            // Some commands ask for the password before they connect, so the person is told that what they typed went nowhere.
+            if (error.Error == ClientError.Untrusted) PrintError(NothingSentText);
             return (null, ExitCode.NotRunning);
         }
         catch (DaemonClientException error)

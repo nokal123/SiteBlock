@@ -100,6 +100,11 @@ internal sealed class SandboxDaemon : IDisposable
             {
                 if (Client(TimeSpan.FromSeconds(2)).Send(new Request(Command.Status)).Ok) return;
             }
+            catch (DaemonClientException e) when (e.Error == ClientError.Untrusted)
+            {
+                // The client refuses a pipe not owned by SYSTEM or Administrators, which is what a sandbox service run without administrator rights creates. Looping would only hide that behind a timeout.
+                throw new InvalidOperationException("The sandbox service's pipe is not owned by Administrators, so the client refused it. On Windows the tests must be run from an elevated terminal (as administrator).");
+            }
             catch (DaemonClientException) { }
             Thread.Sleep(50);
         }

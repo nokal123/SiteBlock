@@ -113,7 +113,7 @@ function Test-Status {
     if ($result.ExitCode -eq 0) {
         Write-Pass 'siteblock status exited 0'
     } else {
-        Write-Fail "siteblock status exited $($result.ExitCode) (2 means the SiteBlock service is not answering)"
+        Write-Fail "siteblock status exited $($result.ExitCode) (2 means the SiteBlock service is not answering, or another program is answering in its place; the line above says which)"
     }
 }
 

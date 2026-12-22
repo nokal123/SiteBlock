@@ -29,6 +29,10 @@ public sealed class PanelModel : ObservableModel
     public const string NotRunningExplanation = "While the service is stopped, nothing repairs the blocks or carries out unblocks. To start it again:";
     /// <summary>The not-running screen's repair step on Windows.</summary>
     public const string NotRunningRepair = "Open the SiteBlock folder you downloaded and double-click Install SiteBlock.cmd again. It asks Windows for administrator rights and repairs the install.";
+    /// <summary>The not-running screen's explanation when another program holds the service's pipe.</summary>
+    public const string AnotherProgramExplanation = "SiteBlock sent it nothing, so nothing you typed was shared. To get SiteBlock back:";
+    /// <summary>The not-running screen's repair step when another program holds the service's pipe.</summary>
+    public const string AnotherProgramRepair = "Restart the PC. If this message is still here afterwards, a program on this PC is posing as SiteBlock. Remove that program, then double-click Install SiteBlock.cmd again.";
     /// <summary>The not-running screen's button.</summary>
     public const string TryAgainTitle = "Try again";
     /// <summary>The footer button.</summary>
@@ -85,6 +89,12 @@ public sealed class PanelModel : ObservableModel
 
     /// <summary>The not-running screen's headline: the client's sentence, such as "The SiteBlock service isn't running."</summary>
     public string NotRunningMessage => Status.Connection.Message ?? new DaemonClientException(ClientError.NotRunning).Message;
+
+    /// <summary>The not-running screen's second line: what a stopped service means, or, when another program holds the service's pipe, that nothing was sent to it.</summary>
+    public string UnreachableExplanation => Status.Connection.AnotherProgramAnswers ? AnotherProgramExplanation : NotRunningExplanation;
+
+    /// <summary>The not-running screen's third line: run the installer again, or, when another program holds the service's pipe, restart the PC.</summary>
+    public string UnreachableRepair => Status.Connection.AnotherProgramAnswers ? AnotherProgramRepair : NotRunningRepair;
 
     /// <summary>True when the home screen has its footer with the Settings button, which needs a password.</summary>
     public bool ShowsFooter => Status.Snapshot?.PasswordSet == true;

@@ -9,8 +9,8 @@ using SiteBlock.Core;
 
 namespace SiteBlock.Windows.Tests;
 
-// Windows-only checks of PipeOwner.IsTrusted against real named pipes. Expected values come from 06-windows.md § PipeServer ("When the pipe is the installed service's pipe")
-// and § Testing item 4: an Administrators-owned pipe is trusted, a pipe owned by the test's own user account is refused, and a failure to read the owner gives false.
+// Windows-only checks of PipeOwner.ReadOwnerSid against real named pipes. Expected values come from 06-windows.md § PipeServer (owner check paragraphs) and § Testing item 4:
+// the Administrators group for a pipe that names it, the test's own account for one that names that account, nothing when the client is not connected or lacks the read-permissions right.
 [SupportedOSPlatform("windows")]
 public sealed class PipeOwnerWindowsTests
 {
@@ -53,58 +53,74 @@ public sealed class PipeOwnerWindowsTests
         return client;
     }
 
-    [ElevatedFact]
-    public async Task IsTrusted_PipeOwnedByAdministratorsGroup_IsTrusted()
-    {
-        RequireElevatedOnGitHub();
-        string name = UniqueName();
-        using var server = CreateServer(name, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
-        using var client = await ConnectAsync(server, name, ClientRights);
-        Assert.True(PipeOwner.IsTrusted(client));
-    }
-
+    // ReadOwnerSid returns the owner's security ID text from the connected pipe. Expected values: 06-windows.md § PipeServer (owner read through the connection; null when it cannot be read).
     [Fact]
-    public async Task IsTrusted_PipeOwnedByTheTestsOwnUserAccount_IsRefused()
+    public async Task ReadOwnerSid_PipeOwnedByTheTestsOwnUserAccount_ReturnsThatUsersSid()
     {
         string name = UniqueName();
         using var me = WindowsIdentity.GetCurrent();
         using var server = CreateServer(name, me.User!);
         using var client = await ConnectAsync(server, name, ClientRights);
-        // Control: the owner really is the user account, so a false below is the owner rule at work and not a failure to read.
-        var owner = (SecurityIdentifier)client.GetAccessControl().GetOwner(typeof(SecurityIdentifier))!;
-        Assert.Equal(me.User, owner);
-        Assert.False(PipeOwner.IsTrusted(client));
+        Assert.Equal(me.User!.Value, PipeOwner.ReadOwnerSid(client));
+        // The client trusts only SYSTEM and Administrators, so this owner is refused.
+        Assert.False(PipeOwner.IsTrustedSid(PipeOwner.ReadOwnerSid(client)));
     }
 
     [ElevatedFact]
-    public async Task IsTrusted_ClientWithoutTheReadPermissionsRight_CannotReadTheOwnerAndFailsClosed()
+    public async Task ReadOwnerSid_PipeOwnedByAdministratorsGroup_ReturnsTheAdministratorsSid()
     {
         RequireElevatedOnGitHub();
         string name = UniqueName();
         using var server = CreateServer(name, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
-        // Positive control on the same pipe: a client with the full right set is trusted, so the false below comes from the missing right alone.
-        using (var full = await ConnectAsync(server, name, ClientRights)) Assert.True(PipeOwner.IsTrusted(full));
-        server.Disconnect();
-        using var limited = await ConnectAsync(server, name, PipeAccessRights.ReadData | PipeAccessRights.WriteData);
-        Assert.False(PipeOwner.IsTrusted(limited));
+        using var client = await ConnectAsync(server, name, ClientRights);
+        Assert.Equal("S-1-5-32-544", PipeOwner.ReadOwnerSid(client));
+        Assert.True(PipeOwner.IsTrustedSid(PipeOwner.ReadOwnerSid(client)));
     }
 
     [Fact]
-    public void IsTrusted_NeverConnectedClientPipe_IsFalseAndDoesNotThrow()
+    public void ReadOwnerSid_NeverConnectedClientPipe_IsNullAndDoesNotThrow()
     {
         using var client = new NamedPipeClientStream(".", UniqueName(), ClientRights, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
-        Assert.False(PipeOwner.IsTrusted(client));
+        Assert.Null(PipeOwner.ReadOwnerSid(client));
     }
 
     [Fact]
-    public async Task IsTrusted_DisposedClientPipe_IsFalseAndDoesNotThrow()
+    public async Task ReadOwnerSid_DisposedClientPipe_IsNullAndDoesNotThrow()
     {
         string name = UniqueName();
         using var me = WindowsIdentity.GetCurrent();
         using var server = CreateServer(name, me.User!);
         var client = await ConnectAsync(server, name, ClientRights);
+        // Control: while connected the owner reads fine, so the null below comes from the disposal.
+        Assert.NotNull(PipeOwner.ReadOwnerSid(client));
         client.Dispose();
-        Assert.False(PipeOwner.IsTrusted(client));
+        Assert.Null(PipeOwner.ReadOwnerSid(client));
+    }
+
+    // The assumption the whole Windows integration suite rests on: a pipe the elevated test process creates with the service's own access list and no owner named is owned by the Administrators group,
+    // which is what lets a client accept a sandbox service. 06-windows.md § Testing item 4.
+    [ElevatedFact]
+    public async Task ReadOwnerSid_PipeCreatedElevatedWithTheServicesAccessListAndNoOwnerNamed_IsTheAdministratorsGroup()
+    {
+        RequireElevatedOnGitHub();
+        string name = UniqueName();
+        using var server = NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, SiteBlock.Service.PipeServer.BuildSecurity(sandbox: true));
+        using var client = await ConnectAsync(server, name, ClientRights);
+        string? owner = PipeOwner.ReadOwnerSid(client);
+        Assert.True(owner == "S-1-5-32-544", $"expected the Administrators group S-1-5-32-544 as the owner, but the owner read was '{owner ?? "(unreadable)"}'");
+    }
+
+    [ElevatedFact]
+    public async Task ReadOwnerSid_ClientWithoutTheReadPermissionsRight_IsNull()
+    {
+        RequireElevatedOnGitHub();
+        string name = UniqueName();
+        using var server = CreateServer(name, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        // Positive control on the same pipe: with the full right set the owner reads, so the null below comes from the missing right alone.
+        using (var full = await ConnectAsync(server, name, ClientRights)) Assert.Equal("S-1-5-32-544", PipeOwner.ReadOwnerSid(full));
+        server.Disconnect();
+        using var limited = await ConnectAsync(server, name, PipeAccessRights.ReadData | PipeAccessRights.WriteData);
+        Assert.Null(PipeOwner.ReadOwnerSid(limited));
     }
 }
 
@@ -131,24 +147,31 @@ internal sealed class StandInFactAttribute : FactAttribute
     }
 }
 
-// DaemonClient against a stand-in on the pipe name "siteblock" (PipeNames.Production), where the owner check applies. Expected values come from 06-windows.md § PipeServer and § Testing item 4:
-// an owner that is not SYSTEM or Administrators gives NotRunning with nothing written to the pipe; an Administrators-owned pipe receives the request. One class means these tests run one after another,
-// and each disposes its server before the next starts, because they share the one fixed pipe name.
+// DaemonClient against stand-in pipes, where the owner check applies on Windows for every pipe name. Expected values come from 06-windows.md § PipeServer and § Testing item 4: an owner that is not
+// SYSTEM or Administrators gives Untrusted with nothing written to the pipe, whichever way the client was pointed at the pipe (the name "siteblock", a name passed to the constructor, or a name in
+// SITEBLOCK_PIPE); an Administrators-owned pipe receives the request and its reply comes back.
+// The "siteblock" name and the SITEBLOCK_PIPE variable are shared by the whole process, so every test that touches either is in this one class (xunit runs a class's tests one after another),
+// and each test disposes its server and restores the variable before the next starts.
+// Design change, not a test bent to the code: a user-owned "siteblock" stand-in used to expect NotRunning; the design now says Untrusted, and NotRunning is kept for an owner that cannot be read.
 [SupportedOSPlatform("windows")]
 public sealed class DaemonClientOwnerCheckTests
 {
     private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes | PipeAccessRights.ReadExtendedAttributes | PipeAccessRights.ReadPermissions;
+    private static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
 
-    // A server pipe named "siteblock" owned by the given SID, with the access list the service gives Authenticated Users (the client rights) plus full control for the current user.
-    private static NamedPipeServerStream CreateStandIn(SecurityIdentifier owner)
+    // A server pipe with the given name owned by the given SID, with the access list the service gives Authenticated Users (the client rights) plus full control for the current user.
+    private static NamedPipeServerStream CreateStandIn(string name, SecurityIdentifier owner)
     {
         var security = new PipeSecurity();
         using var me = WindowsIdentity.GetCurrent();
         security.AddAccessRule(new PipeAccessRule(me.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null), ClientRights, AccessControlType.Allow));
         security.SetOwner(owner);
-        return NamedPipeServerStreamAcl.Create(PipeNames.Production, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
+        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
     }
+
+    // A pipe name no real SiteBlock service uses.
+    private static string RandomName() => "sbstandin-" + Guid.NewGuid().ToString("N");
 
     // Accepts one connection, then reads until the client disconnects (or, when replyAfterLine is set, until a newline arrives, after which it writes the reply line). Returns every byte received and whether the client's disconnect was seen.
     private static async Task<(byte[] Received, bool ClientDisconnected)> ServeOnceAsync(NamedPipeServerStream server, byte[]? replyAfterLine)
@@ -173,43 +196,107 @@ public sealed class DaemonClientOwnerCheckTests
 
     private static Request SecretRequest() => new(Command.Add, Domain: "example.com", Password: "hunter2-secret");
 
-    [StandInFact]
-    public async Task SendAsync_StandInOwnedByTheTestsOwnUser_ThrowsNotRunningAndTheStandInReceivesNoBytes()
+    // Sets SITEBLOCK_PIPE for the duration of the body and puts the old value back, whatever happens.
+    private static async Task WithPipeVariable(string? value, Func<Task> body)
+    {
+        string? before = Environment.GetEnvironmentVariable("SITEBLOCK_PIPE");
+        Environment.SetEnvironmentVariable("SITEBLOCK_PIPE", value);
+        try { await body(); }
+        finally { Environment.SetEnvironmentVariable("SITEBLOCK_PIPE", before); }
+    }
+
+    // A stand-in owned by the test's own user: the client must report Untrusted and the stand-in must see the client hang up without a single byte.
+    private static async Task AssertUserOwnedStandInIsRefusedAsync(string pipeName, Func<DaemonClient> makeClient)
     {
         using var me = WindowsIdentity.GetCurrent();
-        using var server = CreateStandIn(me.User!);
+        using var server = CreateStandIn(pipeName, me.User!);
         // Control: the owner really is the user account, so the refusal below is the owner rule and not something else about the stand-in.
         Assert.Equal(me.User, (SecurityIdentifier)server.GetAccessControl().GetOwner(typeof(SecurityIdentifier))!);
         var served = ServeOnceAsync(server, null);
 
-        var e = await Assert.ThrowsAsync<DaemonClientException>(() => new DaemonClient(PipeNames.Production).SendAsync(SecretRequest()));
+        var e = await Assert.ThrowsAsync<DaemonClientException>(() => makeClient().SendAsync(SecretRequest()));
 
-        Assert.Equal(ClientError.NotRunning, e.Error);
+        Assert.Equal(ClientError.Untrusted, e.Error);
+        Assert.Equal("Another program is answering in place of the SiteBlock service.", e.Message);
         var (received, disconnected) = await served;
         Assert.True(disconnected, "the client should have hung up without writing, which the stand-in sees as the end of the stream");
         Assert.Empty(received);
     }
 
-    [ElevatedFact(needsProductionPipeName: true)]
-    public async Task SendAsync_StandInOwnedByAdministrators_SendsTheRequestLineAndReturnsTheReply()
+    // The Administrators-owned twin: the stand-in gets one newline-ended JSON line with the command and the password, and the client returns the stand-in's reply.
+    private static async Task AssertAdministratorsOwnedStandInIsAnsweredAsync(string pipeName, Func<DaemonClient> makeClient)
     {
         PipeOwnerWindowsTests.RequireElevatedOnGitHub();
-        using var server = CreateStandIn(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        using var server = CreateStandIn(pipeName, Administrators);
         byte[] reply = [.. JsonSerializer.SerializeToUtf8Bytes(Response.Failure(ErrorCode.WrongPassword, "stand-in says no")), (byte)'\n'];
         var served = ServeOnceAsync(server, reply);
 
-        var response = await new DaemonClient(PipeNames.Production).SendAsync(SecretRequest());
+        var response = await makeClient().SendAsync(SecretRequest());
 
         var (received, _) = await served;
-        // The stand-in got exactly one line, a newline-ended JSON request carrying the command and the password.
         Assert.EndsWith("\n", Encoding.UTF8.GetString(received));
         Assert.Equal(1, received.Count(b => b == (byte)'\n'));
         using var doc = JsonDocument.Parse(received.AsMemory(0, received.Length - 1));
         Assert.Contains("hunter2-secret", Encoding.UTF8.GetString(received));
         Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
-        // The client handed back the stand-in's reply.
         Assert.False(response.Ok);
         Assert.Equal(ErrorCode.WrongPassword, response.ErrorCode);
         Assert.Equal("stand-in says no", response.Error);
+    }
+
+    [StandInFact]
+    public async Task SendAsync_StandInNamedSiteblockOwnedByTheTestsOwnUser_ThrowsUntrustedAndTheStandInReceivesNoBytes()
+    {
+        await WithPipeVariable(null, () => AssertUserOwnedStandInIsRefusedAsync(PipeNames.Production, () => new DaemonClient(PipeNames.Production)));
+    }
+
+    [ElevatedFact(needsProductionPipeName: true)]
+    public async Task SendAsync_StandInNamedSiteblockOwnedByAdministrators_SendsTheRequestLineAndReturnsTheReply()
+    {
+        await WithPipeVariable(null, () => AssertAdministratorsOwnedStandInIsAnsweredAsync(PipeNames.Production, () => new DaemonClient(PipeNames.Production)));
+    }
+
+    [Fact]
+    public async Task SendAsync_RandomNameOwnedByTheTestsOwnUserPassedToTheConstructor_ThrowsUntrustedAndTheStandInReceivesNoBytes()
+    {
+        string name = RandomName();
+        await WithPipeVariable(null, () => AssertUserOwnedStandInIsRefusedAsync(name, () => new DaemonClient(name)));
+    }
+
+    [ElevatedFact]
+    public async Task SendAsync_RandomNameOwnedByAdministratorsPassedToTheConstructor_SendsTheRequestLineAndReturnsTheReply()
+    {
+        string name = RandomName();
+        await WithPipeVariable(null, () => AssertAdministratorsOwnedStandInIsAnsweredAsync(name, () => new DaemonClient(name)));
+    }
+
+    // The environment-variable gap: a program running as the person can set SITEBLOCK_PIPE for the tray app and the CLI, so a pipe reached that way must be checked like the installed one.
+    [Fact]
+    public async Task SendAsync_PipeNamedBySiteblockPipeVariableOwnedByTheTestsOwnUser_ThrowsUntrustedAndTheStandInReceivesNoBytes()
+    {
+        string name = RandomName();
+        await WithPipeVariable(name, () => AssertUserOwnedStandInIsRefusedAsync(name, () => new DaemonClient()));
+    }
+
+    [Fact]
+    public async Task SendAsync_PipeNamedBySiteblockPipeVariableAsAFullPipeAddressOwnedByTheTestsOwnUser_ThrowsUntrustedAndTheStandInReceivesNoBytes()
+    {
+        string name = RandomName();
+        await WithPipeVariable(@"\\.\pipe\" + name, () => AssertUserOwnedStandInIsRefusedAsync(name, () => new DaemonClient()));
+    }
+
+    [ElevatedFact]
+    public async Task SendAsync_PipeNamedBySiteblockPipeVariableOwnedByAdministrators_SendsTheRequestLineAndReturnsTheReply()
+    {
+        string name = RandomName();
+        await WithPipeVariable(name, () => AssertAdministratorsOwnedStandInIsAnsweredAsync(name, () => new DaemonClient()));
+    }
+
+    [Fact]
+    public async Task WithPipeVariable_AfterABodyThatThrows_RestoresThePreviousValue()
+    {
+        string? before = Environment.GetEnvironmentVariable("SITEBLOCK_PIPE");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => WithPipeVariable("sbstandin-restore-check", () => throw new InvalidOperationException("boom")));
+        Assert.Equal(before, Environment.GetEnvironmentVariable("SITEBLOCK_PIPE"));
     }
 }

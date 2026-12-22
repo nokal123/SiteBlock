@@ -215,7 +215,7 @@ public sealed class StatusModel : ObservableModel, IDisposable
                     if (response.Ok && response.Status is { } status) ApplyStatus(status, order, reply.ArrivedAt);
                     else ApplyFailure(response.Error ?? StatusRefusedText, order);
                 }
-                else ApplyFailure(reply.FailureText!, order);
+                else ApplyFailure(reply.FailureText!, order, reply.ClientError == ClientError.Untrusted);
             }).ConfigureAwait(false);
         }
         finally
@@ -319,8 +319,8 @@ public sealed class StatusModel : ObservableModel, IDisposable
             await _ui.InvokeAsync(() =>
             {
                 Show(reply.FailureText!, true, scope);
-                // Only "not running" means the connection is gone; a timeout on one command does not make the whole panel unusable.
-                if (reply.ClientError == ClientError.NotRunning) ApplyFailure(reply.FailureText!, order);
+                // Only "not running" and "another program answers" mean the connection is gone; a timeout on one command does not make the whole panel unusable.
+                if (reply.ClientError is ClientError.NotRunning or ClientError.Untrusted) ApplyFailure(reply.FailureText!, order, reply.ClientError == ClientError.Untrusted);
             }).ConfigureAwait(false);
             return false;
         }
@@ -392,12 +392,15 @@ public sealed class StatusModel : ObservableModel, IDisposable
         TabWatcher?.SetRules(status.WatchedTabRules);
     }
 
-    /// <summary>Marks the service unreachable with the sentence that says why, unless a newer reply was already applied. Runs on the dispatcher.</summary>
-    private void ApplyFailure(string text, long order)
+    /// <summary>
+    /// Marks the service unreachable with the sentence that says why, unless a newer reply was already applied. <paramref name="anotherProgramAnswers"/> is true when the cause
+    /// was another program holding the service's pipe, which the panel explains differently from a stopped service. Runs on the dispatcher.
+    /// </summary>
+    private void ApplyFailure(string text, long order, bool anotherProgramAnswers = false)
     {
         if (order <= _lastAppliedRequest) return;
         _lastAppliedRequest = order;
-        Connection = DaemonConnection.NotRunning(text);
+        Connection = DaemonConnection.NotRunning(text, anotherProgramAnswers);
         OnPropertyChanged(nameof(ServiceUnreachable));
     }
 

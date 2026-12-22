@@ -185,6 +185,12 @@ public sealed class CliTests
             Assert.Equal(2, status.ExitCode);
             Assert.False(string.IsNullOrWhiteSpace(status.StandardError));
             Assert.Equal(2, add.ExitCode);
+            // A missing service is NotRunning: its sentence only, without the Untrusted-only second line.
+            foreach (var result in new[] { status, add })
+            {
+                Assert.Equal("The SiteBlock service isn't running.", result.StandardError.Trim());
+                Assert.DoesNotContain("Nothing was sent", result.StandardError);
+            }
         }
         finally
         {
