@@ -308,3 +308,23 @@ The user set an autonomous overnight goal on 2026-10-06 ("make the decisions you
 - Waived: the user turned comprehension gates off for SiteBlock.
 
 ---
+
+## 2026-12-22 — Windows: the tray app and the command line reach the service without administrator rights
+
+**Implemented:**
+- Cause: a person reported that the panel showed "The SiteBlock service isn't running." after a clean install, and that running the installer again changed nothing. Before sending anything, the client checked that SYSTEM serves the pipe by opening the service's process and reading its account. Windows refuses that to a program without administrator rights, and the client reports any failure of the check as `NotRunning`. The tray app and most terminals run without administrator rights, so this affected every normal PC. Every check on GitHub's Windows machine ran as administrator, where the check passes, so no test caught it. Reproduced on GitHub's Windows machine: with both services running, `siteblock status` run as a throwaway account without administrator rights exited 2 with that sentence.
+- Fix: `PipeOwner` in `windows/src/SiteBlock.Core/DaemonClient.cs` reads the owner Windows recorded on the pipe, through the client's own connection, and trusts only SYSTEM (`S-1-5-18`) or the Administrators group (`S-1-5-32-544`). Reading the owner needs only the "read permissions" right the pipe already grants every signed-in user. Any failure to read the owner still sends nothing.
+- `windows/scripts/e2e.ps1` has a new check, `Test-StandardUserStatus`: it runs `siteblock status` as a throwaway ordinary account, reads the service pipe's owner as that account, and shows that the account cannot create a pipe whose owner is Administrators or SYSTEM.
+- Tests: 29 cases for the owner rule, 5 Windows tests of `PipeOwner.IsTrusted` against real pipes and 2 of `DaemonClient` against a stand-in pipe named `siteblock` (an untrusted owner gives `NotRunning` and the stand-in receives no bytes). One audit with 13 mutants: the 11 mutants of the owner rule were killed, and the 2 at the call site survived and led to the stand-in tests in the fix round. GitHub's Windows run of 469f327 passed: every test project and 30/30 end-to-end checks.
+- Not changed, found in review: the `SITEBLOCK_PIPE` environment variable makes the client use another pipe name and skip the owner check, and a refused pipe shows the same sentence as a stopped service.
+
+**User's summary:**
+> Gate waived for this project (user decision, 2026-10-13).
+
+**Gaps found:**
+- Not assessed (gate waived).
+
+**Resolution:**
+- Waived: the user turned comprehension gates off for SiteBlock.
+
+---
