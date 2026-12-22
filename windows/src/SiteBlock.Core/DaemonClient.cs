@@ -72,8 +72,8 @@ public sealed class DaemonClient
 
         await using NamedPipeClientStream pipe = OpenPipe(_pipeName);
         await ConnectAsync(pipe, ct).ConfigureAwait(false);
-        // Nothing is sent, and above all no password, until the installed service's pipe is known to be served by SYSTEM.
-        if (_pipeName == PipeNames.Production && OperatingSystem.IsWindows() && !PipeServerIdentity.IsSystem(pipe)) throw new DaemonClientException(ClientError.NotRunning);
+        // Nothing is sent, and above all no password, until the installed service's pipe is known to have been created by SYSTEM or an administrator.
+        if (_pipeName == PipeNames.Production && OperatingSystem.IsWindows() && !PipeOwner.IsTrusted(pipe)) throw new DaemonClientException(ClientError.NotRunning);
 
         // The reply timer starts once connected. Cancelling it by timeout is told apart from the caller's own cancel below.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -184,44 +184,39 @@ public sealed class DaemonClient
 }
 
 /// <summary>
-/// Checks who serves a pipe, on Windows. The installed SiteBlock service runs as SYSTEM, and only it can create the pipe once it is running; but while the service restarts another program
-/// could create a pipe of the same name and wait for a typed password. Reading the server process's account before sending anything closes that gap.
+/// Checks who created a pipe, on Windows. The installed SiteBlock service runs as SYSTEM, and only it can create the pipe once it is running; but while the service restarts another
+/// program could create a pipe of the same name and wait for a typed password. Windows records an owner on every pipe when it is created, and reading that owner before sending
+/// anything closes the gap. The owner is read from the pipe itself, through the connection the client already holds, because that works for a program without administrator rights.
+/// Such a program is not allowed to open the service's process to ask which account runs it, and the tray app and most terminals run without administrator rights.
 /// </summary>
-[System.Runtime.Versioning.SupportedOSPlatform("windows")]
-internal static class PipeServerIdentity
+internal static class PipeOwner
 {
-    // PROCESS_QUERY_LIMITED_INFORMATION and TOKEN_QUERY | TOKEN_DUPLICATE.
-    private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const uint TokenQueryDuplicate = 0x0008 | 0x0002;
+    /// <summary>The security ID of SYSTEM, the account the service runs as.</summary>
+    private const string SystemSid = "S-1-5-18";
 
-    /// <summary>True only when the process serving the connected pipe runs as SYSTEM; any failure to find out counts as false.</summary>
-    public static bool IsSystem(NamedPipeClientStream pipe)
+    /// <summary>The security ID of the Administrators group. Windows records this group, not SYSTEM itself, as the owner of what a SYSTEM program creates.</summary>
+    private const string AdministratorsSid = "S-1-5-32-544";
+
+    /// <summary>
+    /// True when the owner's security ID is exactly SYSTEM or the Administrators group; false for any other value and for null. A program without administrator rights cannot give
+    /// a pipe either owner, because Windows refuses an owner the program's account is not allowed to name, so its pipe is never trusted. A program with administrator rights can,
+    /// and SiteBlock does not defend against those.
+    /// </summary>
+    public static bool IsTrustedSid(string? ownerSid) => ownerSid is SystemSid or AdministratorsSid;
+
+    /// <summary>True only when the connected pipe's owner is SYSTEM or the Administrators group; any failure to read the owner counts as false, so nothing is sent.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static bool IsTrusted(PipeStream pipe)
     {
         try
         {
-            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint processId)) return false;
-            using var process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
-            if (process.IsInvalid || !OpenProcessToken(process, TokenQueryDuplicate, out var token)) return false;
-            using (token)
-            {
-                using var identity = new System.Security.Principal.WindowsIdentity(token.DangerousGetHandle());
-                return identity.IsSystem;
-            }
+            // Reading the owner needs only the "read permissions" right, which the service's pipe grants every signed-in user and the client asks for when it connects.
+            var owner = pipe.GetAccessControl().GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
+            return IsTrustedSid(owner?.Value);
         }
         catch (Exception)
         {
             return false;
         }
     }
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    private static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(uint access, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool inherit, uint processId);
-
-    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static extern bool OpenProcessToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint access, out Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token);
 }

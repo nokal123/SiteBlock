@@ -337,6 +337,7 @@ function Invoke-ProgramAsUser([string]$userName, [string]$userPassword, [string]
     $info.FileName = $filePath
     $info.Arguments = Join-Arguments $arguments
     $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.CreateNoWindow = $true
@@ -349,21 +350,28 @@ function Invoke-ProgramAsUser([string]$userName, [string]$userPassword, [string]
     $process = [System.Diagnostics.Process]::Start($info)
     $outTask = $process.StandardOutput.ReadToEndAsync()
     $errTask = $process.StandardError.ReadToEndAsync()
+    # The program gets no input: its standard input is closed at once, so it can never wait for a line or read this script's own input.
+    $process.StandardInput.Close()
     $exitCode = -1
+    $timedOut = $false
     if ($process.WaitForExit($timeoutSeconds * 1000)) {
         $exitCode = $process.ExitCode
     } else {
+        $timedOut = $true
         Invoke-Program 'taskkill.exe' @('/T', '/F', '/PID', [string]$process.Id) @() 15 | Out-Null
     }
     $stdout = $outTask.Result
     $stderr = $errTask.Result
-    return New-Object PSObject -Property @{ ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Text = ($stdout + "`n" + $stderr).Trim() }
+    $text = ($stdout + "`n" + $stderr).Trim()
+    if ($timedOut) { $text = ("timed out after $timeoutSeconds seconds and was ended. " + $text).Trim() }
+    return New-Object PSObject -Property @{ ExitCode = $exitCode; StdOut = $stdout; StdErr = $stderr; Text = $text }
 }
 
 # "siteblock status" also answers for an ordinary account that is not an administrator, which is how the tray app and most people's terminals run.
 # Every other check here runs as administrator, so this is the only one that proves a program without administrator rights can talk to the service.
-# It creates a throwaway local account, runs "siteblock status" as that account, and deletes the account again. The failure message also says who
-# owns the service's pipe as that account sees it, because the client decides from the pipe whether the real service is answering.
+# It creates a throwaway local account, runs "siteblock status" as that account, and deletes the account again. The client trusts a pipe only when
+# its owner is SYSTEM or the Administrators group, so a probe script run as the same account also reads who owns the service's pipe, and tries to
+# create two pipes of its own with those two owners, after a control pipe that it owns itself. The check fails when the ordinary account ends up with a pipe that has a trusted owner.
 function Test-StandardUserStatus {
     $userName = 'sbe2e' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     # Upper case, lower case, a digit and a symbol, so Windows' password rule accepts it; 14 characters, because "net user" asks a question about longer ones.
@@ -390,10 +398,29 @@ try {
 } finally {
     $pipe.Dispose()
 }
+# Tries to create a pipe whose owner is the given security ID, and prints the owner the pipe really got, or "refused" and the reason when it was not created.
+function Write-ImpostorResult([string]$label, [string]$wantedOwner) {
+    $result = 'refused'
+    try {
+        $security = New-Object System.IO.Pipes.PipeSecurity
+        $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($wantedOwner)))
+        $security.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($me.User, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+        $name = 'siteblock-e2e-' + [guid]::NewGuid().ToString('N')
+        $server = New-Object System.IO.Pipes.NamedPipeServerStream($name, [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None, 4096, 4096, $security)
+        try { $result = 'created-with-owner-' + $server.GetAccessControl().GetOwner([System.Security.Principal.SecurityIdentifier]).Value } finally { $server.Dispose() }
+    } catch {
+        $result = 'refused because ' + $_.Exception.Message
+    }
+    Write-Output "$label=$result"
+}
+# The control: a pipe that names the account itself as the owner must be created, which shows that a "refused" below comes from the owner and not from a broken attempt.
+Write-ImpostorResult 'ownPipe' $me.User.Value
+Write-ImpostorResult 'impostorAsAdministrators' 'S-1-5-32-544'
+Write-ImpostorResult 'impostorAsSystem' 'S-1-5-18'
 '@
         # The probe is run from a file in the Public folder, which every account can read. Windows limits the command line of a program started as another
-        # account to 1,024 characters, so the script cannot be passed on the command line. A probe that cannot run is reported in the text, not thrown,
-        # because the check is judged by "siteblock status" alone.
+        # account to 1,024 characters, so the script cannot be passed on the command line. A probe that cannot run is reported in the text here and
+        # fails the check below, after "siteblock status" has been judged.
         $probeFile = Join-Path $env:PUBLIC ("siteblock-e2e-probe-" + [guid]::NewGuid().ToString('N') + '.ps1')
         try {
             Set-Content -LiteralPath $probeFile -Value $probeScript -Encoding ASCII
@@ -406,9 +433,19 @@ try {
         }
         if ($status.ExitCode -ne 0) { throw "siteblock status run as an ordinary account exited $($status.ExitCode): $($status.Text) [$probeText]" }
         if ($status.StdOut -notmatch 'SiteBlock') { throw "siteblock status run as an ordinary account answered, but not with a status: $($status.Text) [$probeText]" }
-        return "answered for an ordinary account [$probeText]"
+        # The service's own pipe must have an owner the client trusts, as the ordinary account sees it.
+        if ($probeText -notmatch 'pipeOwner=(S-1-5-18|S-1-5-32-544)(\s|$)') { throw "the service's pipe does not show SYSTEM or Administrators as its owner to an ordinary account [$probeText]" }
+        # The control pipe, which names the ordinary account itself as the owner, must have been created with an owner that is not a trusted one.
+        if ($probeText -notmatch 'ownPipe=created-with-owner-(S-1-5-21-[0-9-]+)(\s|$)') { throw "the probe could not create a pipe owned by the ordinary account itself, so its impostor attempts prove nothing [$probeText]" }
+        # Each impostor attempt must have been refused, or have produced a pipe owned by someone the client does not trust (the account itself).
+        foreach ($label in @('impostorAsAdministrators', 'impostorAsSystem')) {
+            if ($probeText -notmatch "$label=(refused|created-with-owner-(S-[0-9-]+))(\s|$)") { throw "the probe did not report $label, so it is not known whether an ordinary account can pose as the service [$probeText]" }
+            if ($Matches[2] -eq 'S-1-5-18' -or $Matches[2] -eq 'S-1-5-32-544') { throw "an ordinary account created a pipe with the trusted owner $($Matches[2]), so it could pose as the service [$probeText]" }
+        }
+        return "answered for an ordinary account, which could not create a pipe with a trusted owner [$probeText]"
     } finally {
-        Invoke-Program 'net.exe' @('user', $userName, '/delete') @() 30 | Out-Null
+        $deleted = Invoke-Program 'net.exe' @('user', $userName, '/delete') @() 30
+        if ($deleted.ExitCode -ne 0) { Write-Host "note: could not delete the test account $userName (net user exited $($deleted.ExitCode)): $($deleted.Text)" }
     }
 }
 

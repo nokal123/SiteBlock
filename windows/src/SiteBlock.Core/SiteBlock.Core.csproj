@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="SiteBlock.Core.Tests" />
+    <InternalsVisibleTo Include="SiteBlock.Windows.Tests" />
   </ItemGroup>
   <ItemGroup>
     <!-- The family DNS providers file is shared with the Mac version and lives in its source; it is built into this library so the installed programs need no file beside them. -->
