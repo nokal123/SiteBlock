@@ -117,11 +117,12 @@ function Join-Arguments([string[]]$arguments) {
 
 # Runs a program with the given arguments and lines of standard input, waits at most the given seconds, and returns
 # its exit code and what it printed on standard output and standard error. A program that runs too long is ended,
-# with its child processes, and gets exit code -1.
-function Invoke-Program([string]$filePath, [string[]]$arguments, [string[]]$inputLines = @(), [int]$timeoutSeconds = 30) {
+# with its child processes, and gets exit code -1. -rawArguments replaces the argument list with one ready-made command line.
+function Invoke-Program([string]$filePath, [string[]]$arguments, [string[]]$inputLines = @(), [int]$timeoutSeconds = 30, [string]$rawArguments = '') {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $filePath
-    $info.Arguments = Join-Arguments $arguments
+    # A caller that must control the quoting itself (cmd.exe has its own rules) gives the whole command line as one string.
+    if ($rawArguments -ne '') { $info.Arguments = $rawArguments } else { $info.Arguments = Join-Arguments $arguments }
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
@@ -836,6 +837,30 @@ function Test-UpgradeKeepsState {
     if ($cancelAgain.ExitCode -ne 0) { throw "the final siteblock cancel exited $($cancelAgain.ExitCode): $($cancelAgain.Text)" }
 }
 
+# "Install SiteBlock.cmd" installs from a folder named like a second download. A browser saves the second download as
+# "SiteBlock-Windows (1).zip", which unzips to a folder with round brackets in its name, and cmd.exe stops a .cmd file
+# that uses such a path without quotation marks inside a bracketed block. The file is started the way a double-click
+# starts it (cmd.exe /c with the path in doubled quotation marks). Its standard input is closed, so its closing
+# "press any key" does not wait.
+function Test-InstallerFileFromSecondDownload {
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('siteblock-e2e-' + [guid]::NewGuid().ToString('N'))
+    $folder = Join-Path (Join-Path $root 'SiteBlock-Windows (1)') 'SiteBlock'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $folder) -Force | Out-Null
+    Copy-Item -LiteralPath $script:PackageDir -Destination $folder -Recurse
+    $file = Join-Path $folder 'Install SiteBlock.cmd'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "the copy of the package has no Install SiteBlock.cmd at $file" }
+    $result = Invoke-Program (Join-Path $env:SystemRoot 'System32\cmd.exe') @() @() 420 ('/d /c ""' + $file + '""')
+    [System.IO.File]::WriteAllText((Join-Path $LogOut 'install-3-cmd-file.log'), $result.Text)
+    $shown = $result.Text
+    if ($shown.Length -gt 600) { $shown = $shown.Substring($shown.Length - 600) }
+    if ($result.ExitCode -ne 0) { throw "Install SiteBlock.cmd exited $($result.ExitCode) from '$folder'. The end of what it printed: $shown" }
+    foreach ($wanted in @('=== Step 1 of 3', '=== Step 2 of 3', '=== Step 3 of 3', 'SiteBlock is installed and running')) {
+        if ($result.Text -notmatch [regex]::Escape($wanted)) { throw "Install SiteBlock.cmd exited 0 from '$folder' but never printed '$wanted'. The end of what it printed: $shown" }
+    }
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    return "installed from $folder"
+}
+
 # Returns the path of chrome.exe, or $null when Chrome is not installed.
 function Find-Chrome {
     $candidates = @(
@@ -1285,6 +1310,7 @@ try {
         Invoke-Check 'deleted watchdog recreated' { Test-DeletedWatchdogRecreated }
         Invoke-Check 'tray app runs and is restarted' { Test-TrayApp }
         Invoke-Check 'upgrade keeps blocks, password and countdowns' { Test-UpgradeKeepsState }
+        Invoke-Check 'Install SiteBlock.cmd from a second download folder' { Test-InstallerFileFromSecondDownload }
         Invoke-Check 'running Chrome refuses a newly blocked site' { Test-RunningChromeGetsNewBlock }
         Invoke-Check 'live tab watcher' { Test-LiveTabWatcher }
         Invoke-Check 'live tab watcher, whole site' { Test-LiveWholeSite }
